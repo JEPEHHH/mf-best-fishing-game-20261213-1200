@@ -1,78 +1,75 @@
-// The screenshot scenes behind ?shot=start|play|end. Each one plays the real rules forward from a
-// fresh world for a fixed number of steps, steered by a simple autopilot (look ahead each way the
-// paddle could move, keep clear of blocks, chase the lowest coin when that is safe), so the frame
-// is what a short game really looks like and the same seed always gives the same frame.
+// Fishing Game — screenshot scenes for ?shot=start|play|end. Each advances the real rules from a
+// fresh world with an autopilot that keeps the player alive, paints it twice, sets __shotReady.
 import { FIELD, PLAYER, STEP } from './config.js';
-import { EVENT_OVER, KIND_BLOCK } from './world.js';
+import { EVENT_OVER, KIND_BASS } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
 const START_SECONDS = 5;
-const PLAY_SECONDS = 26;
+const PLAY_SECONDS = 28;
 const END_LIMIT_SECONDS = 600;
-/**
- * How far ahead, in seconds, the autopilot checks each way it could move: the play scene's pilot
- * looks well ahead and keeps all its lives; the end scene's looks only a moment ahead, so it is
- * caught out once the blocks speed up, as a hurried player is.
- */
-const HORIZON_PLAY = 0.7;
-const HORIZON_END = 0.25;
+const HORIZON_PLAY = 0.8;
+const HORIZON_END = 0.3;
 const SAMPLE = 1 / 30;
 const DIRECTIONS = [0, -1, 1];
-/** Extra room, each side, it keeps between the paddle and a block. */
-const MARGIN = 10;
+const MARGIN = 12;
 
-/** Seconds until moving in `direction` (-1, 0, 1) runs the paddle into a block; Infinity when it never does. */
-function timeToHit(state, direction, horizon) {
+/** Seconds until moving in `direction` runs the player into a fish (only bass count for end). */
+function timeToHit(state, direction, horizon, avoidBass) {
   const player = state.player;
   for (let t = SAMPLE; t <= horizon; t += SAMPLE) {
-    const x = Math.min(FIELD.width - player.width, Math.max(0, player.x + direction * PLAYER.speed * t));
-    for (let index = 0; index < state.items.length; index += 1) {
-      const item = state.items[index];
-      if (!item.active || item.kind !== KIND_BLOCK) continue;
-      const y = item.y + item.speed * t;
-      if (y + item.height > player.y && y < player.y + player.height && item.x < x + player.width + MARGIN && item.x + item.width > x - MARGIN) return t;
+    const x = Math.min(FIELD.width - player.width,
+      Math.max(0, player.x + direction * PLAYER.speed * t));
+    for (let i = 0; i < state.fish.length; i++) {
+      const f = state.fish[i];
+      if (!f.active) continue;
+      if (avoidBass && f.kind !== KIND_BASS) continue;
+      const kind = f.kind === KIND_BASS ? BASS_KIND : FISH_KIND;
+      const y = f.y + (f.kind === KIND_BASS ? BASS.speed : FISH.speed) * t * 0.3;
+      if (y + f.h > player.y && y < player.y + player.height &&
+          f.x < x + player.width + MARGIN && f.x + f.w > x - MARGIN) return t;
     }
   }
   return Infinity;
 }
 
-/** Of the safe ways to move, the one toward the lowest coin (or the centre); else the one that is hit last. */
-function autopilot(state, horizon) {
-  const player = state.player;
-  let coin = null;
-  for (let index = 0; index < state.items.length; index += 1) {
-    const item = state.items[index];
-    if (item.active && item.kind !== KIND_BLOCK && (coin === null || item.y > coin.y)) coin = item;
+const BASS_KIND = true;
+const FISH_KIND = false;
+const FISH = { speed: 120 };
+const BASS = { speed: 80 };
+
+/** Of the safe ways to move, the one toward the lowest fish (or centre); else the one hit latest. */
+function autopilot(state, horizon, avoidBass) {
+  let targetFish = null;
+  for (let i = 0; i < state.fish.length; i++) {
+    const f = state.fish[i];
+    if (!f.active) continue;
+    if (avoidBass && f.kind === KIND_BASS) continue;
+    if (targetFish === null || f.y > targetFish.y) targetFish = f;
   }
-  const target = coin === null ? FIELD.width / 2 : coin.x + coin.width / 2;
-  const centre = player.x + player.width / 2;
+  const target = targetFish === null ? FIELD.width / 2 : targetFish.x + targetFish.w / 2;
+  const centre = state.player.x + state.player.width / 2;
   const wanted = target > centre + 8 ? 1 : target < centre - 8 ? -1 : 0;
   let best = wanted;
-  let bestTime = timeToHit(state, wanted, horizon);
-  for (let index = 0; index < DIRECTIONS.length && bestTime !== Infinity; index += 1) {
-    const time = timeToHit(state, DIRECTIONS[index], horizon);
-    if (time > bestTime) {
-      bestTime = time;
-      best = DIRECTIONS[index];
-    }
+  let bestTime = timeToHit(state, wanted, horizon, avoidBass);
+  for (let i = 0; i < DIRECTIONS.length && bestTime !== Infinity; i++) {
+    const t = timeToHit(state, DIRECTIONS[i], horizon, avoidBass);
+    if (t > bestTime) { bestTime = t; best = DIRECTIONS[i]; }
   }
   return best;
 }
 
-/**
- * Set `world` to the named scene (start, play or end; any other name is start) and return the
- * screen to draw over it and the best score to show.
- */
+/** Set world to the named scene and return screen + best score to draw. */
 export function stageShot(name, world) {
   world.reset();
   if (name !== 'play' && name !== 'end') {
-    for (let index = 0; index < START_SECONDS / STEP; index += 1) world.step(STEP, 0, true);
+    for (let i = 0; i < START_SECONDS / STEP; i++) world.step(STEP, 0, true);
     return { screen: SCREEN_TITLE, best: 0 };
   }
   const limit = name === 'end' ? END_LIMIT_SECONDS : PLAY_SECONDS;
   const horizon = name === 'end' ? HORIZON_END : HORIZON_PLAY;
-  for (let index = 0; index < limit / STEP; index += 1) {
-    if (world.step(STEP, autopilot(world.state, horizon), false) & EVENT_OVER) break;
+  const avoidBass = name !== 'end';
+  for (let i = 0; i < limit / STEP; i++) {
+    if (world.step(STEP, autopilot(world.state, horizon, avoidBass), false) & EVENT_OVER) break;
   }
   const over = world.state.lives === 0;
   return { screen: over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };

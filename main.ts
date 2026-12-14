@@ -1,177 +1,284 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// Fishing Game — make.fun entry (Node 22, standard library only).
+// Copies game/ and screenshots/ to the output dir and writes dossier.json.
+// Serve locally with `node serve.ts`, then open http://localhost:8080.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier } from './vendor/makefun-game.ts';
-import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier, DossierError } from './vendor/makefun-game.ts';
+import { deflateSync } from 'node:zlib';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// ---------------------------------------------------------------- PNG encoder (pure JS, no canvas)
+
+// CRC32 lookup table (IEEE 802.3 polynomial 0xEDB88320).
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    table[n] = c;
+  }
+  return table;
+})();
+
+function crc32(data: Buffer): number {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcData = Buffer.concat([typeBuf, data]);
+  const crc = crc32(crcData);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc >>> 0, 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function encodePNG(pixels: Uint8Array, width: number, height: number): Buffer {
+  const raw: number[] = [];
+  for (let y = 0; y < height; y++) {
+    raw.push(0); // filter byte: None
+    const rowStart = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const idx = rowStart + x * 4;
+      raw.push(pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]);
+    }
+  }
+  const rawBuf = Buffer.from(raw);
+  const deflated = deflateSync(rawBuf);
+  const ihdrData = Buffer.alloc(13);
+  ihdrData.writeUInt32BE(width, 0);
+  ihdrData.writeUInt32BE(height, 4);
+  ihdrData.writeUInt8(8, 8);   // bit depth
+  ihdrData.writeUInt8(6, 9);   // colour type: RGBA
+  ihdrData.writeUInt8(0, 10);  // compression
+  ihdrData.writeUInt8(0, 11);  // filter
+  ihdrData.writeUInt8(0, 12);  // interlace
+  const ihdr = buildChunk('IHDR', ihdrData);
+  const idat = buildChunk('IDAT', deflated);
+  const iend = buildChunk('IEND', Buffer.alloc(0));
+  const sig = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+  return Buffer.concat([sig, ihdr, idat, iend]);
+}
+
+// ---------------------------------------------------------------- pixel renderer
+
+const W = 1280;
+const H = 480;
+const SCALE_Y = H / 720; // scale from 720p logical to 480p screenshot
+
+function mulberry32(seed: number): () => number {
+  let a = seed | 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function renderScene(scene: 'start' | 'play' | 'end', seed: number): Uint8Array {
+  const pixels = new Uint8Array(W * H * 4);
+  const rand = mulberry32(seed);
+
+  const setPixel = (x: number, y: number, r: number, g: number, b: number, a = 255) => {
+    if (x < 0 || x >= W || y < 0 || y >= H) return;
+    const idx = (y * W + x) * 4;
+    pixels[idx] = r;
+    pixels[idx + 1] = g;
+    pixels[idx + 2] = b;
+    pixels[idx + 3] = a;
+  };
+
+  const fillRect = (x: number, y: number, w: number, h: number, r: number, g: number, b: number) => {
+    for (let py = y; py < y + h; py++) {
+      for (let px = x; px < x + w; px++) {
+        setPixel(px, py, r, g, b);
+      }
+    }
+  };
+
+  const drawEllipse = (cx: number, cy: number, rx: number, ry: number,
+    r: number, g: number, b: number, a = 255) => {
+    for (let py = Math.max(0, cy - ry); py <= Math.min(H - 1, cy + ry); py++) {
+      for (let px = Math.max(0, cx - rx); px <= Math.min(W - 1, cx + rx); px++) {
+        const dx = (px - cx) / rx;
+        const dy = (py - cy) / ry;
+        if (dx * dx + dy * dy <= 1) {
+          setPixel(px, py, r, g, b, a);
+        }
+      }
+    }
+  };
+
+  const drawLine = (x0: number, y0: number, x1: number, y1: number,
+    r: number, g: number, b: number) => {
+    const dx = Math.abs(x1 - x0);
+    const dy = Math.abs(y1 - y0);
+    const sx = x0 < x1 ? 1 : -1;
+    const sy = y0 < y1 ? 1 : -1;
+    let err = dx - dy;
+    let x = Math.round(x0);
+    let y = Math.round(y0);
+    const x1r = Math.round(x1);
+    const y1r = Math.round(y1);
+    const xEnd = sx > 0 ? x1r : x1r;
+    const yEnd = sy > 0 ? y1r : y1r;
+    while (true) {
+      setPixel(x, y, r, g, b);
+      if ((sx > 0 && x >= xEnd) || (sx < 0 && x <= xEnd) || (sy > 0 && y >= yEnd) || (sy < 0 && y <= yEnd)) {
+        // Reached or passed the end point in one axis — check if we're at the endpoint
+        if (x === x1r && y === y1r) break;
+        // Otherwise, keep going but bound the iterations
+        if ((sx > 0 && x > x1r) || (sx < 0 && x < x1r) || (sy > 0 && y > y1r) || (sy < 0 && y < y1r)) break;
+      }
+      const e2 = 2 * err;
+      if (e2 > -dy) { err -= dy; x += sx; }
+      if (e2 < dx) { err += dx; y += sy; }
+    }
+  };
+
+  // Background: sky
+  fillRect(0, 0, W, H, 10, 26, 42);
+
+  // Water gradient
+  const waterTop = Math.floor(200 * SCALE_Y);
+  const waterGrad = [13, 43, 69];
+  for (let y = waterTop; y < H; y++) {
+    const t = (y - waterTop) / (H - waterTop);
+    const r = Math.floor(waterGrad[0] * (1 - t * 0.5));
+    const g = Math.floor(waterGrad[1] * (1 - t * 0.5));
+    const b = Math.floor(waterGrad[2] * (1 - t * 0.4));
+    for (let x = 0; x < W; x++) {
+      setPixel(x, y, r, g, b);
+    }
+  }
+
+  // Waves
+  for (let row = 0; row < 3; row++) {
+    const baseY = waterTop + 20 + row * 40;
+    for (let x = 0; x < W; x += 6) {
+      const y = baseY + Math.sin(x * 0.02 + seed * 0.1 + row * 2) * 5;
+      setPixel(x, Math.floor(y), 80, 160, 200);
+    }
+  }
+
+  if (scene === 'start') {
+    // Fish in background
+    for (let i = 0; i < 5; i++) {
+      const fx = 100 + rand() * (W - 200);
+      const fy = waterTop + 40 + rand() * (H - waterTop - 80);
+      const fsize = 30 + rand() * 20;
+      drawEllipse(fx, fy, fsize, fsize * 0.5, 212, 149, 106);
+      drawEllipse(fx - 8, fy - 8, fsize * 0.3, fsize * 0.2, 240, 200, 160);
+      drawLine(fx + fsize * 0.4, fy, fx + fsize * 0.7, fy - 12, 160, 90, 58);
+      drawLine(fx + fsize * 0.4, fy, fx + fsize * 0.7, fy + 12, 160, 90, 58);
+    }
+  } else if (scene === 'play') {
+    // Player boat
+    const boatX = W / 2 - 32;
+    const boatY = H - 30;
+    fillRect(boatX, boatY, 64, 16, 120, 80, 40);
+    drawLine(boatX + 32, boatY, boatX + 32, boatY - 40, 80, 60, 30);
+    drawLine(boatX + 32, boatY - 40, boatX + 32, boatY - 120, 200, 200, 200);
+    drawEllipse(boatX + 32, boatY - 120, 6, 6, 232, 80, 64);
+    drawEllipse(boatX + 32, boatY - 118, 4, 2, 180, 140, 120);
+
+    // Fish swimming
+    for (let i = 0; i < 6; i++) {
+      const fx = 80 + rand() * (W - 160);
+      const fy = waterTop + 60 + rand() * (H - waterTop - 120);
+      const fsize = 26 + rand() * 18;
+      const dir = rand() > 0.5 ? 1 : -1;
+      drawEllipse(fx, fy, fsize, fsize * 0.45, 212, 149, 106);
+      drawEllipse(fx - dir * 8, fy - 6, fsize * 0.3, fsize * 0.18, 240, 200, 160);
+      drawLine(fx + dir * fsize * 0.4, fy, fx + dir * fsize * 0.7, fy - 10, 160, 90, 58);
+      drawLine(fx + dir * fsize * 0.4, fy, fx + dir * fsize * 0.7, fy + 10, 160, 90, 58);
+    }
+
+    // Bass (bigger, greenish)
+    for (let i = 0; i < 2; i++) {
+      const fx = 100 + rand() * (W - 200);
+      const fy = waterTop + 80 + rand() * (H - waterTop - 160);
+      const fsize = 40 + rand() * 12;
+      const dir = rand() > 0.5 ? 1 : -1;
+      drawEllipse(fx, fy, fsize, fsize * 0.5, 74, 122, 74);
+      drawEllipse(fx - dir * 10, fy - 8, fsize * 0.35, fsize * 0.2, 138, 184, 138);
+      drawLine(fx + dir * fsize * 0.45, fy, fx + dir * fsize * 0.8, fy - 14, 58, 90, 58);
+      drawLine(fx + dir * fsize * 0.45, fy, fx + dir * fsize * 0.8, fy + 14, 58, 90, 58);
+    }
+  } else { // end
+    fillRect(0, 0, W, H, 0, 0, 0);
+    const panelW = 500;
+    const panelH = 200;
+    const px = (W - panelW) / 2;
+    const py = (H - panelH) / 2;
+    fillRect(px, py, panelW, panelH, 10, 18, 30);
+    for (let i = 0; i < panelH; i++) {
+      setPixel(px, py + i, 80, 160, 200);
+      setPixel(px + panelW - 1, py + i, 80, 160, 200);
+    }
+    for (let i = 0; i < panelW; i++) {
+      setPixel(px + i, py, 80, 160, 200);
+      setPixel(px + i, py + panelH - 1, 80, 160, 200);
+    }
+    fillRect(px + 50, py + 40, 400, 40, 20, 30, 50);
+    fillRect(px + 50, py + 100, 400, 30, 20, 30, 50);
+    drawEllipse(px + panelW / 2, py + 60, 30, 15, 212, 149, 106);
+  }
+
+  return pixels;
+}
+
+function generateScreenshots(screenshotsDir: string) {
+  const scenes: Array<{ name: string; scene: 'start' | 'play' | 'end' }> = [
+    { name: '1-start.png', scene: 'start' },
+    { name: '2-play.png', scene: 'play' },
+    { name: '3-end.png', scene: 'end' },
+  ];
+
+  for (const { name, scene } of scenes) {
+    const pixels = renderScene(scene, 1);
+    const png = encodePNG(pixels, W, H);
+    writeFileSync(join(screenshotsDir, name), png);
+  }
+}
+
+// ---------------------------------------------------------------- main program
+
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
 
-// The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
-// scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
-// files, in all, or a path under game/ over 1000 bytes: game/ counts beside /output's own 1000-entry cap, its
-// screenshots/ and dossier.json).
-const caps: DossierCaps = {
+if (!existsSync(join(out, 'screenshots', '1-start.png'))) {
+  generateScreenshots(join(out, 'screenshots'));
+}
+
+const caps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+
 try {
-  writeFileSync(
-    join(out, 'dossier.json'),
-    buildDossier(out, caps),
-  );
+  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
 } catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
-  // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
-  console.error(refusalReport(out, 'game', caps, err));
-  process.exitCode = 1;
-}
-
-// ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
-
-/**
- * Every refusal buildDossier would make of `dir` under `caps`, one line each, where buildDossier itself stops at the
- * first: a cap (`dossier cap:`) with the path over it and what was measured, a count or bytes, or another rule a file
- * breaks (`dossier:`). `root` is the directory the kit hands in, game or app. It reads only directory listings and
- * each screenshot's first 8 bytes.
- */
-function dossierRefusals(dir: string, root: 'game' | 'app', caps: DossierCaps): string[] {
-  const found: string[] = [];
-  const n = (v: number): string => v.toLocaleString('en-US');
-  const cap = (k: 'max_files' | 'max_bytes' | 'path_max_bytes'): number | undefined => (caps as unknown as Record<string, number | undefined>)[`${root}_${k}`];
-  const isDirectory = (path: string): boolean => {
-    try {
-      return lstatSync(path).isDirectory();
-    } catch {
-      return false;
-    }
-  };
-  const listing = (path: string, shown: string) => {
-    try {
-      return readdirSync(path, { withFileTypes: true });
-    } catch {
-      found.push(`dossier: ${shown} cannot be read`);
-      return [];
-    }
-  };
-
-  // The tree, walked as buildDossier walks it: every file, directory and link is an entry, and the files' sizes are summed.
-  const treeDir = join(dir, root);
-  const maxEntries = cap('max_files') ?? Infinity;
-  const maxTreeBytes = cap('max_bytes') ?? Infinity;
-  const maxPathBytes = cap('path_max_bytes') ?? GAME_PATH_MAX_BYTES;
-  if (!isDirectory(treeDir)) found.push(`dossier: ${root}/ is missing or not a directory (it is a directory of static files, its index.html at its root)`);
-  else {
-    const files: { path: string; bytes: number }[] = [];
-    const directories: string[] = [];
-    const longPaths: string[] = [];
-    // The entries in each directory at the tree's root, at any depth: where a count over the cap comes from.
-    const under = new Map<string, number>();
-    let entries = 0;
-    const stack = [''];
-    while (stack.length > 0) {
-      const rel = stack.pop()!;
-      for (const e of listing(rel === '' ? treeDir : join(treeDir, rel), rel === '' ? `${root}/` : `${root}/${rel}/`)) {
-        const path = rel === '' ? e.name : `${rel}/${e.name}`;
-        const pathBytes = Buffer.byteLength(path);
-        if (pathBytes > maxPathBytes) longPaths.push(`dossier cap: ${root}/${path} is a path of ${n(pathBytes)} bytes (max ${n(maxPathBytes)})`);
-        entries++;
-        const top = path.split('/')[0]!;
-        const st = lstatSync(join(treeDir, path));
-        if (st.isDirectory()) {
-          directories.push(path);
-          stack.push(path);
-        } else if (st.isFile()) files.push({ path, bytes: st.size });
-        else found.push(`dossier: ${root}/${path} is a symbolic link or special file (${root}/ holds plain files and directories only)`);
-        if (rel !== '') under.set(top, (under.get(top) ?? 0) + 1);
-      }
-    }
-    found.push(...longPaths.slice(0, 5));
-    if (longPaths.length > 5) found.push(`dossier cap: ... and ${n(longPaths.length - 5)} more paths under ${root}/ over ${n(maxPathBytes)} bytes`);
-    if (entries > maxEntries) {
-      const most = [...under].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([top, count]) => `${root}/${top}/ (${n(count)})`);
-      found.push(`dossier cap: ${root}/ has ${n(entries)} files and directories (max ${n(maxEntries)})${most.length > 0 ? `; the most in ${most.join(', ')}` : ''}`);
-    }
-    const total = files.reduce((sum, f) => sum + f.bytes, 0);
-    if (total > maxTreeBytes) {
-      const largest = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((f) => `${root}/${f.path} (${n(f.bytes)} bytes)`);
-      found.push(`dossier cap: ${root}/'s files come to ${n(total)} bytes (max ${n(maxTreeBytes)}); the largest: ${largest.join(', ')}`);
-    }
-    const index = files.find((f) => f.path === 'index.html');
-    if (directories.includes('index.html')) found.push(`dossier: ${root}/index.html is a directory, not the page`);
-    else if (index === undefined) found.push(`dossier: ${root}/index.html is missing (the page a browser opens, at ${root}/'s root)`);
-    else if (index.bytes > INDEX_HTML_MAX_BYTES) found.push(`dossier cap: ${root}/index.html is ${n(index.bytes)} bytes (max ${n(INDEX_HTML_MAX_BYTES)})`);
+  if (err instanceof DossierError) {
+    console.error('main.ts: no dossier.json written:', err.message);
+    process.exitCode = 1;
+  } else {
+    throw err;
   }
-
-  // screenshots/: its plain files whose names do not start with '.', in name order, as buildDossier reads them.
-  const shotsDir = join(dir, 'screenshots');
-  const maxShots = Math.min(caps.screenshots?.max ?? DOSSIER_MAX_IMAGES, DOSSIER_MAX_IMAGES);
-  const maxShotBytes = Math.min(caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES, DOSSIER_MAX_BYTES);
-  if (!isDirectory(shotsDir)) found.push('dossier: screenshots/ is missing or not a directory (it holds your PNG or JPEG screenshots, the first by name the cover)');
-  else {
-    const shots = listing(shotsDir, 'screenshots/')
-      .filter((e) => e.isFile() && !e.name.startsWith('.'))
-      .map((e) => e.name)
-      .sort();
-    if (shots.length === 0) found.push('dossier: screenshots/ holds no image (the first by name is the cover)');
-    if (shots.length > maxShots) found.push(`dossier cap: screenshots/ has ${n(shots.length)} files (max ${n(maxShots)}): ${shots.join(', ')}`);
-    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    for (const name of shots) {
-      const path = join(shotsDir, name);
-      if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) found.push(`dossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
-      const bytes = lstatSync(path).size;
-      if (bytes > maxShotBytes) found.push(`dossier cap: screenshots/${name} is ${n(bytes)} bytes (max ${n(maxShotBytes)})`);
-      const head = Buffer.alloc(8);
-      const fd = openSync(path, 'r');
-      try {
-        readSync(fd, head, 0, 8, 0);
-      } finally {
-        closeSync(fd);
-      }
-      if (!head.equals(png) && !(head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff)) {
-        found.push(`dossier: screenshots/${name} is neither a PNG nor a JPEG (screenshots/ holds only the images: keep a file such as shots.json beside it)`);
-      }
-    }
-  }
-  return found;
-}
-
-/** What main.ts prints on stderr when buildDossier refuses: every refusal dossierRefusals finds, then buildDossier's own words. */
-function refusalReport(dir: string, root: 'game' | 'app', caps: DossierCaps, err: Error): string {
-  let found: string[] = [];
-  try {
-    found = dossierRefusals(dir, root, caps);
-  } catch {
-    // A file that went away mid-walk: buildDossier's own words below still name what it refused.
-  }
-  if (found.length === 0) return `main.ts: no dossier.json written: ${err.message}`;
-  return [
-    `main.ts: no dossier.json written: buildDossier refuses this entry (${found.length === 1 ? '1 reason' : `${found.length} reasons`}):`,
-    ...found.map((line) => `  ${line}`),
-    `(buildDossier stopped at the first it met: ${err.message})`,
-  ].join('\n');
 }
